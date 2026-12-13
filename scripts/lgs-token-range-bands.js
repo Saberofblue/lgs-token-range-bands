@@ -181,6 +181,14 @@ class RangeBands {
   /** Drawn bands, keyed by token id. @type {Map<string, PIXI.Container>} */
   static #bands = new Map();
 
+  /** What each token's bands are, for anything that draws them elsewhere (the Tactics View overlay). */
+  static #rings = new Map();
+
+  /** @returns {{tokenId: string, x: number, y: number, bands: {radius: number, color: string, name: string}[]}[]} scene px */
+  static get rings() {
+    return [...this.#rings.values()];
+  }
+
   static get layer() {
     if (!this.#layer || this.#layer.destroyed || this.#layer.parent !== canvas.interface) {
       this.#layer = new PIXI.Container();
@@ -203,6 +211,7 @@ class RangeBands {
   static reset() {
     for (const c of this.#bands.values()) if (!c.destroyed) c.destroy({ children: true });
     this.#bands.clear();
+    this.#rings.clear();
     if (this.#layer && !this.#layer.destroyed) this.#layer.destroy({ children: true });
     this.#layer = null;
   }
@@ -211,6 +220,7 @@ class RangeBands {
     const c = this.#bands.get(tokenId);
     if (c && !c.destroyed) c.destroy({ children: true });
     this.#bands.delete(tokenId);
+    this.#rings.delete(tokenId);
     canvas.tokens.hud?.render();
   }
 
@@ -232,11 +242,13 @@ class RangeBands {
     const pxPerUnit = canvas.dimensions.size / canvas.dimensions.distance;
     const { x: cx, y: cy } = token.center;
 
+    const rings = { tokenId, x: cx, y: cy, bands: [] };
     const group = new PIXI.Container();
     group.eventMode = "none";
     // outermost first so the inner bands draw on top
     for (let i = ranges.length - 1; i >= 0; i--) {
       const radius = ranges[i].distance * multiplier * pxPerUnit;
+      rings.bands.push({ radius, color: BAND_COLORS[i] ?? "#ffffff", name: ranges[i].name });
       const fill = foundry.utils.Color.from(BAND_COLORS[i] ?? "#ffffff");
       const shape = new PIXI.Graphics();
       shape.lineStyle(2, 0x0000ff, 0.8).beginFill(fill, 0.25).drawCircle(cx, cy, radius).endFill();
@@ -251,6 +263,8 @@ class RangeBands {
     }
     this.layer.addChild(group);
     this.#bands.set(tokenId, group);
+    this.#rings.set(tokenId, rings);
+    TacticsViewBands.wake();
     canvas.tokens.hud?.render();
     return true;
   }
@@ -259,6 +273,159 @@ class RangeBands {
     for (const id of this.tokenIds) this.draw(id);
   }
 }
+
+/* -------------------------------------------- */
+/*  Rutz's Tactics View                         */
+/* -------------------------------------------- */
+
+/**
+ * Rutz's Tactics View (module "rutz-diorama") covers the 2D canvas with its own 3D picture of the map, so the
+ * bands drawn on the canvas are hidden while it is open. This draws the same bands over that view: each band is a
+ * circle lying on the ground at its token's feet, put on screen with the view's own camera.
+ */
+class TacticsViewBands {
+  static #overlay = null;
+  static #running = false;
+
+  static get api() {
+    const mod = game.modules.get("rutz-diorama");
+    return mod?.active ? mod.api : null;
+  }
+
+  /** Start following the view; stops by itself once no bands are shown. */
+  static wake() {
+    if (this.#running || !this.api) return;
+    this.#running = true;
+    const tick = () => {
+      if (!RangeBands.rings.length) {
+        this.#running = false;
+        this.#remove();
+        return;
+      }
+      try {
+        this.#frame();
+      } catch (err) {
+        console.warn(`${MODULE_ID} | drawing range bands over the Tactics View failed`, err);
+        this.#running = false;
+        this.#remove();
+        return;
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  static #remove() {
+    this.#overlay?.remove();
+    this.#overlay = null;
+  }
+
+  /** The overlay canvas, laid exactly over the view's own. */
+  static #surface(viewCanvas) {
+    let el = this.#overlay;
+    if (!el || el.parentElement !== viewCanvas.parentElement) {
+      this.#remove();
+      el = this.#overlay = document.createElement("canvas");
+      el.className = "lgs-range-bands-tactics";
+      el.style.cssText = "position:absolute;pointer-events:none;";
+      viewCanvas.insertAdjacentElement("afterend", el);
+    }
+    const w = viewCanvas.clientWidth, h = viewCanvas.clientHeight;
+    const ratio = window.devicePixelRatio || 1;
+    el.style.left = `${viewCanvas.offsetLeft}px`;
+    el.style.top = `${viewCanvas.offsetTop}px`;
+    el.style.width = `${w}px`;
+    el.style.height = `${h}px`;
+    if (el.width !== Math.round(w * ratio) || el.height !== Math.round(h * ratio)) {
+      el.width = Math.round(w * ratio);
+      el.height = Math.round(h * ratio);
+    }
+    const ctx = el.getContext("2d");
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    return ctx;
+  }
+
+  /**
+   * Where a token stands in the view's own space: x and z in grid squares, y the height of the ground there.
+   * The view's layout of the token is used when it has one; otherwise the token's place on the scene.
+   */
+  static #foot(renderer, ring) {
+    const placed = renderer._layoutOf?.(ring.tokenId);
+    if (placed?.ring) return [placed.ring[0], placed.ground ?? 0, placed.ring[2]];
+    const d = canvas.dimensions;
+    const square = (canvas.grid?.isSquare ?? true) && !canvas.grid?.isHexagonal;
+    // the view counts squares from the grid line at or before the scene's corner
+    const ox = square ? Math.floor(d.sceneX / d.size + 1e-6) * d.size : d.sceneX;
+    const oy = square ? Math.floor(d.sceneY / d.size + 1e-6) * d.size : d.sceneY;
+    return [(ring.x - ox) / d.size, 0, (ring.y - oy) / d.size];
+  }
+
+  static #frame() {
+    const view = this.api?.isOpen ? this.api.view : null;
+    const renderer = view?.renderer;
+    if (!view?.canvas?.isConnected || typeof renderer?.project !== "function") return this.#remove();
+    const ctx = this.#surface(view.canvas);
+    const size = canvas.dimensions.size;
+    const STEPS = 72;
+    for (const ring of RangeBands.rings) {
+      const [fx, fy, fz] = this.#foot(renderer, ring);
+      // outermost first, as on the 2D canvas, so the inner bands lie on top
+      for (const band of ring.bands) {
+        const r = band.radius / size;
+        let top = null;
+        ctx.beginPath();
+        for (let i = 0; i < STEPS; i++) {
+          const a = (i / STEPS) * Math.PI * 2;
+          const p = renderer.project([fx + Math.cos(a) * r, fy + 0.02, fz + Math.sin(a) * r]);
+          if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) { top = null; break; }
+          if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+          if (!top || p.y < top.y) top = p;
+        }
+        if (!top) continue;
+        ctx.closePath();
+        ctx.globalAlpha = 0.25;
+        ctx.fillStyle = band.color;
+        ctx.fill();
+        ctx.globalAlpha = 0.8;
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#0000ff";
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+        ctx.font = "bold 15px Signika, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "#000000";
+        ctx.strokeText(band.name, top.x, top.y - 3);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(band.name, top.x, top.y - 3);
+      }
+    }
+  }
+
+  /** A button on the view's own panel: toggles the bands of the selected tokens, as the Token HUD button does. */
+  static addPanelButton() {
+    const api = this.api;
+    if (typeof api?.addPanelButton !== "function") return;
+    api.addPanelButton({
+      id: MODULE_ID,
+      svg: '<circle cx="8" cy="8" r="6.5"/><circle cx="8" cy="8" r="3"/>',
+      label: "Range Bands",
+      gmOnly: false,
+      onClick: () => {
+        const tokens = canvas.tokens?.controlled ?? [];
+        if (!tokens.length) return ui.notifications.info("Token Range Bands: select a token first.");
+        for (const token of tokens) toggleRangeBands(token);
+      },
+    });
+  }
+}
+
+Hooks.once("ready", () => {
+  // the view registers its api in its own ready hook, which may run after this one
+  setTimeout(() => TacticsViewBands.addPanelButton(), 0);
+});
 
 /**
  * Toggle the range bands of a token, here and on every other client looking at this scene.

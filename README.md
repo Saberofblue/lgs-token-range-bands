@@ -56,3 +56,7 @@ The range band code is based on the code by _Leogar_ on the Foundry Vtt Discord 
 The narrative range bands were inspired by module _Roger's Additional Metric Ruler Labels_ by Roger92.
 
 
+
+## Rutz's Tactics View
+
+With [Rutz's Tactics View](https://www.patreon.com/Rutz179) (module `rutz-diorama`, tested with 3.0.0) active, range bands shown for a token are also drawn over the 3D view, lying on the ground around the token and following the camera. The view's panel gains a Range Bands button (two circles) that toggles the bands of the selected tokens, the same as the Token HUD button.
